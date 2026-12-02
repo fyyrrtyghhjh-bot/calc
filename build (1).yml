@@ -1,0 +1,114 @@
+name: Build APK
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      KS_PASS: calc-sign-key-2026
+      KS_PATH: ${{ github.workspace }}/release.p12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - name: Signing key
+        env:
+          PRIVATE: ${{ github.event.repository.private }}
+        run: |
+          if [ "$PRIVATE" = "true" ]; then
+            if [ ! -f release.p12 ]; then
+              keytool -genkeypair -storetype PKCS12 -keystore release.p12 -storepass "$KS_PASS" -keypass "$KS_PASS" -alias calc -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Calculator"
+              git config user.name "build-bot"
+              git config user.email "build-bot@users.noreply.github.com"
+              git add release.p12
+              git commit -m "Add signing key"
+              git push origin HEAD:main
+            fi
+            echo "SIGN=1" >> "$GITHUB_ENV"
+          else
+            echo "::warning::Репозиторій публічний, тому постійний ключ підпису не використовується. Зроби репозиторій приватним: Settings, Danger zone, Change visibility."
+          fi
+      - name: Create Capacitor project
+        run: |
+          mkdir www
+          cp "$(ls calc-*.html | sort -V | tail -1)" www/index.html
+          npm init -y
+          npm install @capacitor/core@^7 @capacitor/cli@^7 @capacitor/android@^7 @capacitor/app-launcher@^7
+          npx cap init "Калькулятор" com.example.calc --web-dir www
+          npx cap add android
+          if [ "$SIGN" = "1" ]; then
+            cat >> android/app/build.gradle << 'EOF4'
+
+          android {
+              signingConfigs {
+                  debug {
+                      storeFile file(System.getenv("KS_PATH"))
+                      storePassword System.getenv("KS_PASS")
+                      keyAlias "calc"
+                      keyPassword System.getenv("KS_PASS")
+                      storeType "pkcs12"
+                  }
+              }
+          }
+          EOF4
+          fi
+          sed -i 's#</manifest>#    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />\n    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />\n    <uses-permission android:name="android.permission.KILL_BACKGROUND_PROCESSES" />\n</manifest>#' android/app/src/main/AndroidManifest.xml
+          D=android/app/src/main/java/com/example/calc
+          mkdir -p $D
+          cp "$(ls plugin-*.java | sort -V | tail -1)" $D/LaunchPlugin.java
+          cp "$(ls service-*.java | sort -V | tail -1)" $D/ClickService.java
+          mkdir -p android/app/src/main/res/xml android/app/src/main/res/values
+          cat > android/app/src/main/res/xml/accessibility_service_config.xml << 'EOF3'
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+            android:accessibilityEventTypes="typeWindowStateChanged"
+            android:accessibilityFeedbackType="feedbackGeneric"
+            android:canPerformGestures="true"
+            android:description="@string/click_desc"
+            android:notificationTimeout="100" />
+          EOF3
+          cat > android/app/src/main/res/values/click_strings.xml << 'EOF3'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+            <string name="click_desc">Автоклікер: виконує натискання на екрані за вашою командою. Вміст екрана не читається.</string>
+          </resources>
+          EOF3
+          sed -i 's#</application>#    <service android:name=".ClickService" android:label="Калькулятор: автоклікер" android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE" android:exported="true"><intent-filter><action android:name="android.accessibilityservice.AccessibilityService" /></intent-filter><meta-data android:name="android.accessibilityservice" android:resource="@xml/accessibility_service_config" /></service>\n</application>#' android/app/src/main/AndroidManifest.xml
+          cat > $D/MainActivity.java << 'EOF2'
+          package com.example.calc;
+
+          import android.os.Bundle;
+          import com.getcapacitor.BridgeActivity;
+
+          public class MainActivity extends BridgeActivity {
+            @Override
+            public void onCreate(Bundle savedInstanceState) {
+              registerPlugin(LaunchPlugin.class);
+              super.onCreate(savedInstanceState);
+            }
+          }
+          EOF2
+          npx cap sync android
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Build APK
+        working-directory: android
+        run: |
+          for i in 1 2 3 4; do
+            ./gradlew assembleDebug && exit 0
+            echo "Спроба $i не вдалася (можливо, ліміт запитів Maven). Чекаю 60 с і пробую знову..."
+            sleep 60
+          done
+          exit 1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: calculator-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
